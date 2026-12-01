@@ -438,6 +438,9 @@ void XC7Packer::pack_gbs()
     // but this is where the clock buffers get their bels and it has to run
     // after pack_io() has placed the pads it reads.
     constrain_bufios();
+    // The BUFIOs and BUFRs a BUFMR drives, now that the BUFMR has its site
+    // and pack_iologic() has put the I/O logic at its pads.
+    constrain_bufmr_sinks();
 }
 
 void XC7Packer::preplace_clocking()
@@ -538,13 +541,49 @@ void XC7Packer::constrain_bufios()
         log_info("    Constrained %s '%s' to bel '%s' (dedicated site of the pad at %s)\n", ci->type.c_str(ctx),
                  ctx->nameOf(ci), ctx->nameOfBel(dedicated), ctx->nameOfBel(drv->bel));
     }
+}
 
-    // A BUFMR reaches the BUFRs and BUFIOs of its own clock region and of the
-    // regions above and below it, through the PHASER_IN reference muxes of
-    // the CMT column -- and nothing else.  The placer knows none of this and
-    // puts a BUFR it drives in any region, which the router then cannot
-    // reach.  Bind each such buffer to a site the BUFMR's output reaches over
-    // dedicated clock wires, nearest first, as for a pad above.
+// Whether a clock can get from src to dst over the wires route_clocks() may
+// use: the same breadth-first walk as find_bel_with_short_route().
+static bool clock_route_exists(Context *ctx, WireId src, WireId dst)
+{
+    const size_t max_visit = 200000;
+    pool<WireId> visited;
+    std::queue<WireId> visit;
+    visit.push(src);
+    visited.insert(src);
+    while (!visit.empty() && visited.size() < max_visit) {
+        WireId cursor = visit.front();
+        visit.pop();
+        if (cursor == dst)
+            return true;
+        for (auto pip : ctx->getPipsDownhill(cursor)) {
+            WireId w = ctx->getPipDstWire(pip);
+            IdString intent = ctx->getWireType(w);
+            const bool wire_is_not_clock_routing =
+                    intent.in(id_NODE_DOUBLE, id_NODE_HLONG, id_NODE_HQUAD, id_NODE_VLONG, id_NODE_VQUAD,
+                              id_NODE_SINGLE, id_NODE_CLE_OUTPUT, id_NODE_OPTDELAY, id_BENTQUAD, id_DOUBLE, id_HLONG,
+                              id_HQUAD, id_OPTDELAY, id_SINGLE, id_VLONG, id_VLONG12, id_VQUAD, id_PINBOUNCE);
+            if (wire_is_not_clock_routing || visited.count(w))
+                continue;
+            visited.insert(w);
+            visit.push(w);
+        }
+    }
+    return false;
+}
+
+// A BUFMR reaches the BUFRs and BUFIOs of its own clock region and of the
+// regions above and below it, through the PHASER_IN reference muxes of the
+// CMT column -- and nothing else.  The placer knows none of this and puts a
+// BUFR or BUFIO it drives in any region, which the router then cannot reach.
+// So bind each such buffer, once the BUFMR has its site and pack_iologic() has
+// put the I/O logic at its pads: to a free site the BUFMR's output reaches whose own output
+// reaches the clock pins of every placed sink (a BUFIO's IDDR/ISERDES sits at
+// its data pad, so this picks the pad's region), or, when no sink is placed,
+// to the nearest such site.
+void XC7Packer::constrain_bufmr_sinks()
+{
     for (auto &cell : ctx->cells) {
         CellInfo *mr = cell.second.get();
         const bool is_placed_bufmr = mr->type == id_BUFMRCE && mr->bel != BelId();
@@ -560,13 +599,47 @@ void XC7Packer::constrain_bufios()
                     ci->type.in(id_BUFIO_BUFIO, id_BUFR_BUFR) && usr.port == id_I && ci->bel == BelId();
             if (!is_unbound_regional_buffer)
                 continue;
-            BelId reachable = find_bel_with_short_route(mr_wire, ci->type, id_I);
-            if (reachable == BelId())
-                log_error("%s '%s': no free site is reachable from BUFMR '%s' at %s\n", ci->type.c_str(ctx),
-                          ctx->nameOf(ci), ctx->nameOf(mr), ctx->nameOfBel(mr->bel));
-            ctx->bindBel(reachable, ci, STRENGTH_LOCKED);
+
+            std::vector<WireId> sink_wires;
+            NetInfo *out = ci->getPort(id_O);
+            if (out != nullptr)
+                for (auto &s : out->users)
+                    if (s.cell->bel != BelId()) {
+                        WireId w = ctx->getBelPinWire(s.cell->bel, s.port);
+                        if (w != WireId())
+                            sink_wires.push_back(w);
+                    }
+
+            BelId chosen;
+            // Nothing placed to aim for: the nearest site, as for a pad.
+            if (sink_wires.empty())
+                chosen = find_bel_with_short_route(mr_wire, ci->type, id_I);
+            for (BelId b : ctx->getBels()) {
+                if (chosen != BelId())
+                    break;
+                if (ctx->getBelType(b) != ci->type || !ctx->checkBelAvail(b))
+                    continue;
+                WireId in = ctx->getBelPinWire(b, id_I), o = ctx->getBelPinWire(b, id_O);
+                if (!clock_route_exists(ctx, mr_wire, in))
+                    continue;
+                bool reaches_sinks = true;
+                for (auto w : sink_wires)
+                    if (!clock_route_exists(ctx, o, w)) {
+                        reaches_sinks = false;
+                        break;
+                    }
+                if (!reaches_sinks)
+                    continue;
+                chosen = b;
+                break;
+            }
+            if (chosen == BelId())
+                log_error("%s '%s': no free site is reachable from BUFMR '%s' at %s that also reaches its "
+                          "placed sinks\n",
+                          ci->type.c_str(ctx), ctx->nameOf(ci), ctx->nameOf(mr), ctx->nameOfBel(mr->bel));
+            ctx->bindBel(chosen, ci, STRENGTH_LOCKED);
             log_info("    Constrained %s '%s' to bel '%s' (reached from BUFMR '%s')\n", ci->type.c_str(ctx),
-                     ctx->nameOf(ci), ctx->nameOfBel(reachable), ctx->nameOf(mr));
+                     ctx->nameOf(ci), ctx->nameOfBel(chosen), ctx->nameOf(mr));
         }
     }
 }
