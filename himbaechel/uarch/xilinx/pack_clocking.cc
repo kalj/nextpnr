@@ -525,12 +525,22 @@ void XC7Packer::bind_constrained_regional_buffers()
         const bool is_regional_buffer = regional_types.count(ci->type) > 0;
         auto attr = ci->attrs.find(id_BEL);
         const bool has_a_bel_attribute = attr != ci->attrs.end();
-        const bool is_unbound = ci->bel == BelId();
-        if (!is_regional_buffer || !has_a_bel_attribute || !is_unbound)
+        if (!is_regional_buffer || !has_a_bel_attribute)
             continue;
         // A bel that does not exist, is of another type or is taken is
         // reported by the placer, which checks every BEL attribute.
         BelId bel = ctx->getBelByNameStr(attr->second.as_string());
+        // Nothing binds a regional buffer before this but its LOC, just
+        // above: a BEL elsewhere contradicts it, and the clock region would
+        // be worked out from a site the placer then has to leave.
+        const bool is_bound = ci->bel != BelId();
+        const bool loc_and_bel_disagree = is_bound && bel != BelId() && bel != ci->bel;
+        if (loc_and_bel_disagree)
+            log_error("%s '%s' has LOC '%s' and BEL '%s', which name different bels\n", ci->type.c_str(ctx),
+                      ctx->nameOf(ci), ci->attrs.count(id_LOC) ? ci->attrs.at(id_LOC).as_string().c_str() : "?",
+                      attr->second.as_string().c_str());
+        if (is_bound)
+            continue;
         const bool bel_can_take_the_cell =
                 bel != BelId() && ctx->isValidBelForCellType(ci->type, bel) && ctx->checkBelAvail(bel);
         if (!bel_can_take_the_cell)
