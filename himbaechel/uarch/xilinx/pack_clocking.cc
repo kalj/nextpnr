@@ -504,8 +504,56 @@ void XC7Packer::preplace_clocking()
 // A table of pad->site pairs would answer the same question for artix7 today
 // and be wrong for the next family; the graph is per-part data and already
 // knows.
+// A regional buffer's LOC or BEL is applied after packing, at prePlace and in
+// the placer.  Everything here that depends on the buffer's site runs before
+// that: the clock rectangle of its sinks (constrain_regional_clock_sinks) is
+// only made for a buffer that has a bel by then, so a LOC'd BUFR fed from
+// anything but a pad got none, and its sinks were placed anywhere.  A pad-fed
+// one was bound to the pad's dedicated site and then moved by its LOC,
+// leaving the rectangle on the old site.  Bind the user's sites first.
+void XC7Packer::bind_constrained_regional_buffers()
+{
+    const pool<IdString> regional_types{id_BUFIO_BUFIO, id_BUFR_BUFR, id_BUFMRCE};
+    const bool a_regional_buffer_has_a_loc = std::any_of(ctx->cells.begin(), ctx->cells.end(), [&](const auto &cell) {
+        return regional_types.count(cell.second->type) && cell.second->attrs.count(id_LOC);
+    });
+    if (a_regional_buffer_has_a_loc)
+        uarch->apply_loc_constraints(regional_types);
+
+    for (auto &cell : ctx->cells) {
+        CellInfo *ci = cell.second.get();
+        const bool is_regional_buffer = regional_types.count(ci->type) > 0;
+        auto attr = ci->attrs.find(id_BEL);
+        const bool has_a_bel_attribute = attr != ci->attrs.end();
+        if (!is_regional_buffer || !has_a_bel_attribute)
+            continue;
+        // A bel that does not exist, is of another type or is taken is
+        // reported by the placer, which checks every BEL attribute.
+        BelId bel = ctx->getBelByNameStr(attr->second.as_string());
+        // Nothing binds a regional buffer before this but its LOC, just
+        // above: a BEL elsewhere contradicts it, and the clock region would
+        // be worked out from a site the placer then has to leave.
+        const bool is_bound = ci->bel != BelId();
+        const bool loc_and_bel_disagree = is_bound && bel != BelId() && bel != ci->bel;
+        if (loc_and_bel_disagree)
+            log_error("%s '%s' has LOC '%s' and BEL '%s', which name different bels\n", ci->type.c_str(ctx),
+                      ctx->nameOf(ci), ci->attrs.count(id_LOC) ? ci->attrs.at(id_LOC).as_string().c_str() : "?",
+                      attr->second.as_string().c_str());
+        if (is_bound)
+            continue;
+        const bool bel_can_take_the_cell =
+                bel != BelId() && ctx->isValidBelForCellType(ci->type, bel) && ctx->checkBelAvail(bel);
+        if (!bel_can_take_the_cell)
+            continue;
+        ctx->bindBel(bel, ci, STRENGTH_LOCKED);
+        log_info("    Constrained %s '%s' to bel '%s' (its BEL attribute)\n", ci->type.c_str(ctx), ctx->nameOf(ci),
+                 ctx->nameOfBel(bel));
+    }
+}
+
 void XC7Packer::constrain_bufios()
 {
+    bind_constrained_regional_buffers();
     const pool<IdString> inbuf_types{id_IOB33M_INBUF_EN, id_IOB33S_INBUF_EN, id_IOB33_INBUF_EN,
                                      id_IOB18_INBUF_DCIEN, id_IOB18M_INBUF_DCIEN};
     for (auto &cell : ctx->cells) {
