@@ -1217,6 +1217,13 @@ TEST_F(XilinxPackTest, carry4_bel_places_its_chain)
     const CellInfo *root = ctx->cells.at(c1->cluster).get();
     EXPECT_NE(root, c1);
     EXPECT_EQ(root->attrs.at(id_BEL).as_string(), ctx->getBelName(bels.first).str(ctx));
+    // c1's offset from the root, as the placer applies it, lands on c1's own BEL
+    EXPECT_EQ(c1->constr_x, 0);
+    EXPECT_TRUE(c1->constr_abs_z);
+    Loc c1_loc = ctx->getBelLocation(bels.first);
+    c1_loc.y += c1->constr_y;
+    c1_loc.z = c1->constr_z;
+    EXPECT_EQ(ctx->getBelByLocation(c1_loc), bels.second);
 }
 
 // BELs on two CARRY4s of one chain that do not put them one after the other
